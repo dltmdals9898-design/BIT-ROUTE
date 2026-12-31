@@ -20,6 +20,15 @@ st.set_page_config(
 HARDCODED_TMAP_KEY = "P9IRybujnj2diDDjHtG8e4GY0y3FMsQp2p8QVQrZ"
 NAVER_APP_NAME = "bit-route.streamlit.app"
 
+MAX_STOPS = 20
+
+DATE_PATTERN = re.compile(r"\d{2,4}\s*[.\-/]\s*\d{1,2}(?:\s*[.\-/]\s*\d{1,2})?\s*\.?")
+NET_PATTERN = re.compile(r"(LTE|5G|CDMA|유선|SKT|LGU|LG\s*U\+|KT\s*\()", re.IGNORECASE)
+TYPE_PATTERN = re.compile(r"^(LED|LCD)(\s*\([^)]*\))?$", re.IGNORECASE)
+MOUNT_PATTERN = re.compile(r"^(거치형|독립형|지주형|벽부형|통합형|부착형)$")
+MOBILE_LINE_PATTERN = re.compile(r"^0?(\d{4})$")
+MNG_LINE_PATTERN = re.compile(r"^\d{1,4}$")
+
 
 # --- 1. 정류장 데이터 로드 ---
 @st.cache_data
@@ -33,6 +42,8 @@ stops_db = load_stops()
 # 세션 상태 초기화
 if "selected_codes" not in st.session_state:
     st.session_state["selected_codes"] = []
+if "stop_meta" not in st.session_state:
+    st.session_state["stop_meta"] = {}
 if "feedback" not in st.session_state:
     st.session_state["feedback"] = None
 
@@ -53,6 +64,164 @@ def haversine_km(lat1, lon1, lat2, lon2):
     dl = math.radians(lon2 - lon1)
     a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
     return 2 * R * math.asin(math.sqrt(a))
+
+
+def norm_name(text):
+    return re.sub(r"[\s.\-_/()]+", "", str(text or "")).lower()
+
+
+def classify_extra_fields(fields):
+    """장애 내역의 부가 필드(정류장명, 통신, 유형, 설치형태, 설치일자, 제조사)를 자동 분류"""
+    meta = {}
+    leftovers = []
+    for raw in fields:
+        tok = str(raw).strip()
+        if not tok:
+            continue
+        if DATE_PATTERN.fullmatch(tok):
+            meta.setdefault("install_date", tok)
+        elif NET_PATTERN.search(tok) and len(tok) <= 20:
+            meta.setdefault("net", tok)
+        elif TYPE_PATTERN.fullmatch(tok):
+            meta.setdefault("type", tok)
+        elif MOUNT_PATTERN.fullmatch(tok):
+            meta.setdefault("mount", tok)
+        elif MNG_LINE_PATTERN.fullmatch(tok):
+            # 관리번호로 추정되는 짧은 숫자 라인은 무시
+            continue
+        else:
+            leftovers.append(tok)
+
+    if leftovers:
+        meta["report_name"] = leftovers[0]
+        if len(leftovers) >= 2:
+            meta["maker"] = leftovers[-1]
+    return meta
+
+
+def parse_fault_or_codes(raw_text, stops_dict):
+    """
+    세 가지 입력 형태를 모두 지원:
+    1) 세로형 장애 내역 복사본 (관리번호 / 0xxxx / 정류장명 / KT(LTE) / LED / 거치형 / 설치일 / 제조사)
+    2) 가로형(엑셀/표) 탭 구분 복사본
+    3) 단순 번호 목록 (7253, 7080 / 05081 06195 등)
+    반환: (matched_codes, missing_codes, meta_map, mode)
+    """
+    lines = [ln.strip() for ln in str(raw_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return [], [], {}, "empty"
+
+    # 1) 탭 구분(엑셀 가로 복사) 형태 감지
+    has_tabs = any("\t" in ln for ln in lines)
+    if has_tabs:
+        matched = []
+        missing = []
+        meta_map = {}
+        seen = set()
+        for ln in lines:
+            cols = [c.strip() for c in ln.split("\t") if c.strip()]
+            found_idx = None
+            found_code = None
+            for ci, col in enumerate(cols):
+                m = MOBILE_LINE_PATTERN.fullmatch(col)
+                if m and m.group(1) in stops_dict:
+                    found_idx = ci
+                    found_code = m.group(1)
+                    break
+            if found_code:
+                if found_code not in seen:
+                    seen.add(found_code)
+                    matched.append(found_code)
+                    after = cols[found_idx + 1 :]
+                    meta = classify_extra_fields(after)
+                    if meta:
+                        meta_map[found_code] = meta
+            else:
+                # 유효 번호를 못 찾은 행에서 날짜가 아닌 0xxxx/xxxx 미등록 코드 체크
+                scrubbed = DATE_PATTERN.sub(" ", ln)
+                for m in re.finditer(r"(?<!\d)0?(\d{4})(?!\d)", scrubbed):
+                    c = m.group(1)
+                    if c not in stops_dict and c not in missing:
+                        # 5자리 0xxxx이거나 일반 숫자 입력인 경우에만 미등록 표시
+                        raw_tok = m.group(0)
+                        if raw_tok.startswith("0") or len(cols) <= 2:
+                            missing.append(c)
+        return matched, missing, meta_map, "tsv"
+
+    # 2) 세로형 장애 내역 감지 (0xxxx 단독 줄 또는 장비/통신 키워드 포함)
+    is_vertical_report = any(
+        re.fullmatch(r"0\d{4}", ln)
+        or NET_PATTERN.search(ln)
+        or TYPE_PATTERN.fullmatch(ln)
+        or MOUNT_PATTERN.fullmatch(ln)
+        for ln in lines
+    )
+
+    if is_vertical_report:
+        anchors = []
+        for idx, ln in enumerate(lines):
+            m = MOBILE_LINE_PATTERN.fullmatch(ln)
+            if m and m.group(1) in stops_dict:
+                anchors.append((idx, m.group(1)))
+
+        if anchors:
+            matched = []
+            meta_map = {}
+            seen = set()
+            mng_line_indices = set()
+
+            for pos, (line_idx, code) in enumerate(anchors):
+                next_anchor_idx = anchors[pos + 1][0] if pos + 1 < len(anchors) else len(lines)
+                block_end = next_anchor_idx
+                # 다음 정류장 번호 바로 위 줄이 짧은 숫자면 다음 항목의 관리번호로 보고 제외
+                if pos + 1 < len(anchors) and next_anchor_idx - 1 > line_idx:
+                    prev_ln = lines[next_anchor_idx - 1]
+                    if MNG_LINE_PATTERN.fullmatch(prev_ln):
+                        block_end = next_anchor_idx - 1
+                        mng_line_indices.add(next_anchor_idx - 1)
+                if pos == 0 and line_idx > 0 and MNG_LINE_PATTERN.fullmatch(lines[line_idx - 1]):
+                    mng_line_indices.add(line_idx - 1)
+
+                if code not in seen:
+                    seen.add(code)
+                    matched.append(code)
+                    extra = lines[line_idx + 1 : block_end]
+                    meta = classify_extra_fields(extra)
+                    if meta:
+                        meta_map[code] = meta
+
+            # 0xxxx 형태인데 stops_db에 없는 번호만 미등록 후보로 검출 (관리번호·날짜 제외)
+            missing = []
+            for idx, ln in enumerate(lines):
+                if idx in mng_line_indices:
+                    continue
+                if re.fullmatch(r"0\d{4}", ln):
+                    c = ln[1:]
+                    if c not in stops_dict and c not in missing:
+                        missing.append(c)
+
+            return matched, missing, meta_map, "vertical"
+
+    # 3) 일반 번호 목록 (쉼표/띄어쓰기/줄바꿈 혼용, 4자리 및 0xxxx 5자리 모두 허용)
+    scrubbed = DATE_PATTERN.sub(" ", raw_text)
+    codes = list(dict.fromkeys(re.findall(r"(?<!\d)0?(\d{4})(?!\d)", scrubbed)))
+    matched = [c for c in codes if c in stops_dict]
+    missing = [c for c in codes if c not in stops_dict]
+    return matched, missing, {}, "plain"
+
+
+def format_meta_line(stop, meta):
+    parts = [f"관리번호 {stop['mng_no']}"]
+    if stop.get("addr"):
+        parts.append(stop["addr"])
+    if meta:
+        hw = [meta.get(k) for k in ("type", "mount", "maker") if meta.get(k)]
+        if hw:
+            parts.append(" · ".join(hw))
+        rep_name = meta.get("report_name", "")
+        if rep_name and norm_name(rep_name) != norm_name(stop.get("name", "")):
+            parts.append(f"내역명: {rep_name}")
+    return " · ".join(parts)
 
 
 def wgs84_to_epsg3857(lon, lat):
@@ -297,9 +466,8 @@ def call_tmap_optimization(app_key, start_pt, end_pt, via_stops):
 
 # --- 2. 화면 UI ---
 st.title("🚌 정류장 장애처리 최적 경로")
-st.caption(f"등록 가능 정류장: {len(stops_db):,}개 (쉼터·테스트 제외, 4자리 모바일 번호 기준)")
+st.caption(f"등록 가능 정류장: {len(stops_db):,}개 (쉼터·테스트 제외, 05081 / 5081 모두 입력 가능)")
 
-# Secrets가 있으면 우선 사용하고, 없으면 상단 HARDCODED_TMAP_KEY 자동 사용
 default_key = ""
 try:
     default_key = st.secrets.get("TMAP_APP_KEY", "")
@@ -331,65 +499,97 @@ with st.sidebar:
     custom_end_lat = st.number_input("도착 위도", value=37.4200, format="%.6f", disabled=(end_mode != "직접 지정"))
     custom_end_lon = st.number_input("도착 경도", value=127.1265, format="%.6f", disabled=(end_mode != "직접 지정"))
 
-# --- 3. 정류장 번호 하나씩 등록 (엔터 또는 등록 버튼) ---
-with st.form("add_stop_form", clear_on_submit=True):
-    col_in, col_btn = st.columns([3.5, 1.2])
-    code_input = col_in.text_input(
-        "모바일 번호 입력",
-        placeholder="4자리 번호 입력 (예: 7253)",
-        label_visibility="collapsed",
-        max_chars=10,
-    )
-    submitted = col_btn.form_submit_button("등록", type="primary", use_container_width=True)
+# --- 3. 입력 탭 (기존 1개씩 등록 + 장애내역 붙여넣기) ---
+tab_single, tab_bulk = st.tabs(["🔢 번호 1개씩 등록", "📋 장애내역 · 여러 번호 붙여넣기"])
 
-    if submitted:
-        cleaned = code_input.strip()
-        m = re.search(r"\b(\d{4})\b", cleaned)
-        if not m:
-            st.session_state["feedback"] = ("error", f"4자리 모바일 번호를 입력해 주세요. (입력값: '{cleaned}')")
-        else:
-            code = m.group(1)
-            if code not in stops_db:
-                st.session_state["feedback"] = ("error", f"[{code}] 목록에 없는 정류장 번호입니다.")
-            elif code in st.session_state["selected_codes"]:
-                stop = stops_db[code]
-                st.session_state["feedback"] = ("warning", f"[{code}] {stop['name']} 은(는) 이미 등록되어 있습니다.")
-            elif len(st.session_state["selected_codes"]) >= 20:
-                st.session_state["feedback"] = ("warning", "한 번에 최대 20개까지만 등록할 수 있습니다.")
+with tab_single:
+    with st.form("add_stop_form", clear_on_submit=True):
+        col_in, col_btn = st.columns([3.5, 1.2])
+        code_input = col_in.text_input(
+            "모바일 번호 입력",
+            placeholder="번호 입력 (예: 7253 또는 05081)",
+            label_visibility="collapsed",
+            max_chars=10,
+        )
+        submitted = col_btn.form_submit_button("등록", type="primary", use_container_width=True)
+
+        if submitted:
+            cleaned = code_input.strip()
+            m = re.search(r"(?<!\d)0?(\d{4})(?!\d)", cleaned)
+            if not m:
+                st.session_state["feedback"] = ("error", f"4자리(또는 앞 0 포함 5자리) 모바일 번호를 입력해 주세요. (입력값: '{cleaned}')")
             else:
-                st.session_state["selected_codes"].append(code)
-                stop = stops_db[code]
-                st.session_state["feedback"] = ("success", f"[{code}] {stop['name']} 반영되었습니다.")
+                code = m.group(1)
+                if code not in stops_db:
+                    st.session_state["feedback"] = ("error", f"[{code}] 목록에 없는 정류장 번호입니다.")
+                elif code in st.session_state["selected_codes"]:
+                    stop = stops_db[code]
+                    st.session_state["feedback"] = ("warning", f"[{code}] {stop['name']} 은(는) 이미 등록되어 있습니다.")
+                elif len(st.session_state["selected_codes"]) >= MAX_STOPS:
+                    st.session_state["feedback"] = ("warning", f"한 번에 최대 {MAX_STOPS}개까지만 등록할 수 있습니다.")
+                else:
+                    st.session_state["selected_codes"].append(code)
+                    stop = stops_db[code]
+                    st.session_state["feedback"] = ("success", f"[{code}] {stop['name']} 반영되었습니다.")
 
-# 여러 번호 한 번에 붙여넣기 (보조 기능)
-with st.expander("📋 여러 번호 한 번에 붙여넣기"):
+with tab_bulk:
+    st.caption("세로형 장애 내역(관리번호·0xxxx·정류장명·KT(LTE)·LED·거치형·설치일·제조사), 엑셀 표 복사, 단순 번호 나열 모두 자동 인식합니다.")
     with st.form("bulk_add_form", clear_on_submit=True):
         bulk_text = st.text_area(
-            "번호 여러 개 입력",
-            placeholder="7253, 7080, 6117 처럼 복사해서 붙여넣기",
-            height=80,
+            "장애 내역 또는 번호 여러 개 붙여넣기",
+            placeholder="예시 1 (장애 내역 그대로 붙여넣기):\n678\n05081\n래미안위례.위례고운초등학교앞\nKT(LTE)\nLED\n거치형\n2025.12.31.\n솔루파인\n\n예시 2 (번호만):\n7253, 7080, 06195",
+            height=170,
             label_visibility="collapsed",
         )
-        bulk_submit = st.form_submit_button("일괄 등록", use_container_width=True)
+        col_opt, col_bsub = st.columns([2.8, 1.4])
+        replace_mode = col_opt.checkbox("기존 목록 비우고 새로 반영", value=False)
+        bulk_submit = col_bsub.form_submit_button("자동 분석 · 등록", type="primary", use_container_width=True)
+
         if bulk_submit:
-            codes = list(dict.fromkeys(re.findall(r"\b\d{4}\b", bulk_text)))
+            matched, missing, meta_map, mode = parse_fault_or_codes(bulk_text, stops_db)
+            if replace_mode and (matched or missing):
+                st.session_state["selected_codes"] = []
+                st.session_state["stop_meta"] = {}
+                st.session_state.pop("route_result", None)
+
             added = []
-            missing = []
-            for c in codes:
-                if c not in stops_db:
-                    missing.append(c)
-                elif c not in st.session_state["selected_codes"] and len(st.session_state["selected_codes"]) < 20:
+            duplicates = []
+            overflow = []
+            for c in matched:
+                if c in st.session_state["selected_codes"]:
+                    if c in meta_map:
+                        st.session_state["stop_meta"][c] = meta_map[c]
+                    duplicates.append(c)
+                elif len(st.session_state["selected_codes"]) >= MAX_STOPS:
+                    overflow.append(c)
+                else:
                     st.session_state["selected_codes"].append(c)
+                    if c in meta_map:
+                        st.session_state["stop_meta"][c] = meta_map[c]
                     added.append(f"{c}({stops_db[c]['name']})")
+
+            mode_label = {
+                "vertical": "장애내역(세로형)",
+                "tsv": "표(엑셀형)",
+                "plain": "번호목록",
+            }.get(mode, "")
+
             if added:
-                msg = f"{len(added)}개 반영되었습니다: " + ", ".join(added)
+                prefix = f"[{mode_label}] " if mode_label else ""
+                msg = f"{prefix}{len(added)}개 반영되었습니다."
+                if duplicates:
+                    msg += f" / 중복 제외 {len(duplicates)}건"
                 if missing:
                     msg += f" / 없는 번호: {', '.join(missing)}"
+                if overflow:
+                    msg += f" / 최대 {MAX_STOPS}개 초과 제외: {', '.join(overflow)}"
                 st.session_state["feedback"] = ("success", msg)
             elif missing:
                 st.session_state["feedback"] = ("error", f"목록에 없는 번호입니다: {', '.join(missing)}")
+            elif duplicates:
+                st.session_state["feedback"] = ("warning", f"이미 등록된 번호입니다 ({len(duplicates)}건): {', '.join(duplicates)}")
             else:
-                st.session_state["feedback"] = ("warning", "새로 추가할 번호가 없습니다.")
+                st.session_state["feedback"] = ("warning", "인식된 정류장 번호가 없습니다.")
 
 # 반영/오류 알림 표시
 if st.session_state["feedback"]:
@@ -410,6 +610,7 @@ if matched_stops:
     h_col.subheader(f"📝 등록된 정류장 ({len(matched_stops)}개)")
     if clr_col.button("전체 삭제", use_container_width=True):
         st.session_state["selected_codes"] = []
+        st.session_state["stop_meta"] = {}
         st.session_state["feedback"] = ("warning", "등록된 정류장을 모두 삭제했습니다.")
         st.session_state.pop("route_result", None)
         st.rerun()
@@ -417,10 +618,15 @@ if matched_stops:
     for idx, s in enumerate(matched_stops, start=1):
         with st.container(border=True):
             c_info, c_del = st.columns([4.2, 1.0])
-            addr_txt = f" · {s['addr']}" if s["addr"] else ""
-            c_info.markdown(f"**{idx}. [{s['mobile']}] {s['name']}**{addr_txt}")
+            meta = st.session_state["stop_meta"].get(s["mobile"], {})
+            detail = format_meta_line(s, meta)
+            c_info.markdown(
+                f"**{idx}. [{s['mobile']}] {s['name']}**  \n<small>{detail}</small>",
+                unsafe_allow_html=True,
+            )
             if c_del.button("제거", key=f"remove_{s['mobile']}", use_container_width=True):
                 st.session_state["selected_codes"].remove(s["mobile"])
+                st.session_state["stop_meta"].pop(s["mobile"], None)
                 st.session_state["feedback"] = ("warning", f"[{s['mobile']}] {s['name']} 제거되었습니다.")
                 st.session_state.pop("route_result", None)
                 st.rerun()
@@ -431,8 +637,8 @@ if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_conta
         st.error("TMAP App Key가 비어 있습니다. 코드 상단 HARDCODED_TMAP_KEY 또는 사이드바 설정을 확인해 주세요.")
     elif len(matched_stops) < 2:
         st.error("최소 2개 이상의 정류장을 등록해 주세요.")
-    elif len(matched_stops) > 20:
-        st.error("한 번에 최대 20개까지 최적화할 수 있습니다.")
+    elif len(matched_stops) > MAX_STOPS:
+        st.error(f"한 번에 최대 {MAX_STOPS}개까지 최적화할 수 있습니다.")
     else:
         start_pt = {"name": start_name, "lat": start_lat, "lon": start_lon}
 
@@ -502,7 +708,6 @@ if "route_result" in st.session_state:
     if len(kakao_links) > 1 or len(naver_links) > 1:
         st.caption("ℹ️ 카카오맵·네이버지도 모두 한 번에 경유지 5개(총 7지점)까지 지원해 구간별로 자동 분할됩니다.")
 
-    # 카카오맵 전체 경로 (웹)
     if len(kakao_links) == 1:
         st.link_button(
             f"🟡 카카오맵 웹 경로 열기 ({kakao_links[0]['range']})",
@@ -518,7 +723,6 @@ if "route_result" in st.session_state:
                 use_container_width=True,
             )
 
-    # 네이버지도 전체 경로 (웹)
     if len(naver_links) == 1:
         st.link_button(
             f"🟢 네이버지도 웹 경로 열기 ({naver_links[0]['range']})",
@@ -534,7 +738,6 @@ if "route_result" in st.session_state:
                 use_container_width=True,
             )
 
-    # 네이버지도 앱 전용 경로 (스마트폰용 nmap:// 스킴)
     if naver_links:
         btn_items = []
         for lk in naver_links:
@@ -597,8 +800,9 @@ if "route_result" in st.session_state:
             title = f"**{idx}. [{s['mobile']}] {s['name']}**"
             if done:
                 title = f"~~{idx}. [{s['mobile']}] {s['name']}~~"
-            addr_txt = f" · {s['addr']}" if s["addr"] else ""
-            col_info.markdown(f"{title}  \n<small>관리번호 {s['mng_no']}{addr_txt}</small>", unsafe_allow_html=True)
+            meta = st.session_state["stop_meta"].get(s["mobile"], {})
+            detail = format_meta_line(s, meta)
+            col_info.markdown(f"{title}  \n<small>{detail}</small>", unsafe_allow_html=True)
 
             tmap_url = make_tmap_deeplink(s["name"], s["lon"], s["lat"])
             kakao_url = make_kakaomap_link(s["name"], s["lon"], s["lat"])
