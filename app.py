@@ -231,8 +231,8 @@ if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_conta
 # --- 5. 결과 표시 (요약 + 지도 + 체크리스트 + 티맵 바로가기) ---
 if "route_result" in st.session_state:
     res = st.session_state["route_result"]
-    total_km = res["total_distance"] / 1000
-    total_min = round(res["total_time"] / 60)
+    total_km = float(res["total_distance"] or 0) / 1000
+    total_min = round(float(res["total_time"] or 0) / 60)
 
     c1, c2, c3 = st.columns(3)
     c1.metric("방문 지점", f"{len(res['stops'])}곳")
