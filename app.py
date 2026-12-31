@@ -149,10 +149,10 @@ with st.sidebar:
         help="SK open API에서 발급받은 TMAP App Key를 입력하세요.",
     )
     st.divider()
-    st.subheader("출발지 좌표 (기본: 성남시청)")
-    start_name = st.text_input("출발지 이름", value="성남시청(출발)")
-    start_lat = st.number_input("출발 위도", value=37.4200, format="%.6f")
-    start_lon = st.number_input("출발 경도", value=127.1265, format="%.6f")
+    st.subheader("출발지 좌표 (기본: 탄천종합운동장)")
+    start_name = st.text_input("출발지 이름", value="탄천종합운동장(출발)")
+    start_lat = st.number_input("출발 위도", value=37.411442, format="%.6f")
+    start_lon = st.number_input("출발 경도", value=127.121306, format="%.6f")
 
     st.subheader("도착지 설정")
     end_mode = st.radio(
