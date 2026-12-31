@@ -29,7 +29,7 @@ stops_db = load_stops()
 if "selected_codes" not in st.session_state:
     st.session_state["selected_codes"] = []
 if "feedback" not in st.session_state:
-    st.session_state["feedback"] = None  # ("success" | "warning" | "error", msg)
+    st.session_state["feedback"] = None
 
 
 def safe_float(val, default=0.0):
@@ -50,14 +50,73 @@ def haversine_km(lat1, lon1, lat2, lon2):
     return 2 * R * math.asin(math.sqrt(a))
 
 
+def clean_kakao_name(name):
+    """카카오맵 URL 구분자(, /)가 이름에 섞여 경로가 깨지는 것을 방지"""
+    cleaned = re.sub(r"[,/]", " ", str(name)).strip()
+    return re.sub(r"\s+", " ", cleaned) or "지점"
+
+
 def make_tmap_deeplink(name, lon, lat):
     encoded = quote(name)
     return f"tmap://route?goalname={encoded}&goalx={lon}&goaly={lat}"
 
 
 def make_kakaomap_link(name, lon, lat):
-    encoded = quote(name)
+    encoded = quote(clean_kakao_name(name))
     return f"https://map.kakao.com/link/to/{encoded},{lat},{lon}"
+
+
+def make_kakaomap_route_links(start_pt, ordered_stops, end_pt=None, include_end_pt=False):
+    """
+    카카오맵 공식 웹 길찾기 URL 생성 (/link/by/car/이름,위도,경도/...)
+    카카오맵은 경유지 최대 5개(출발+경유5+도착 = 총 7지점)까지 1회 전달 가능하므로
+    지점이 더 많으면 이어지는 구간으로 자동 분할해 버튼 목록을 반환.
+    """
+    points = [
+        {"label": "출발", "name": start_pt["name"], "lat": start_pt["lat"], "lon": start_pt["lon"]}
+    ]
+    for idx, s in enumerate(ordered_stops, start=1):
+        points.append({
+            "label": f"{idx}번",
+            "name": f"{idx}.{s['mobile']} {s['name']}",
+            "lat": s["lat"],
+            "lon": s["lon"],
+        })
+    if include_end_pt and end_pt is not None:
+        points.append({
+            "label": "도착",
+            "name": end_pt["name"],
+            "lat": end_pt["lat"],
+            "lon": end_pt["lon"],
+        })
+
+    if len(points) < 2:
+        return []
+
+    # 한 링크당 최대 7개 지점 (출발 1 + 경유 5 + 도착 1)
+    max_pts = 7
+    links = []
+    start_idx = 0
+    part = 1
+    while start_idx < len(points) - 1:
+        end_idx = min(start_idx + max_pts - 1, len(points) - 1)
+        chunk = points[start_idx : end_idx + 1]
+        segments = [
+            f"{quote(clean_kakao_name(p['name']))},{p['lat']},{p['lon']}"
+            for p in chunk
+        ]
+        url = "https://map.kakao.com/link/by/car/" + "/".join(segments)
+        label_range = f"{chunk[0]['label']} → {chunk[-1]['label']}"
+        links.append({
+            "part": part,
+            "range": label_range,
+            "url": url,
+            "count": len(chunk),
+        })
+        start_idx = end_idx
+        part += 1
+
+    return links
 
 
 def call_tmap_optimization(app_key, start_pt, end_pt, via_stops):
@@ -89,7 +148,7 @@ def call_tmap_optimization(app_key, start_pt, end_pt, via_stops):
         "endName": end_pt["name"],
         "endX": str(end_pt["lon"]),
         "endY": str(end_pt["lat"]),
-        "searchOption": "0",  # 0: 교통최적+추천
+        "searchOption": "0",
         "viaPoints": via_points,
     }
 
@@ -287,10 +346,12 @@ if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_conta
             end_pt = {"name": f"{start_name}(복귀)", "lat": start_lat, "lon": start_lon}
             via_list = matched_stops
             last_stop = None
+            include_end_pt = True
         elif end_mode == "직접 지정":
             end_pt = {"name": "지정 도착지", "lat": custom_end_lat, "lon": custom_end_lon}
             via_list = matched_stops
             last_stop = None
+            include_end_pt = True
         else:
             farthest = max(
                 matched_stops,
@@ -299,6 +360,7 @@ if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_conta
             end_pt = {"name": f"[{farthest['mobile']}] {farthest['name']}", "lat": farthest["lat"], "lon": farthest["lon"]}
             via_list = [s for s in matched_stops if s["mobile"] != farthest["mobile"]]
             last_stop = farthest
+            include_end_pt = False
 
         with st.spinner("실제 도로 기준 최적 순서를 계산하는 중..."):
             try:
@@ -309,6 +371,7 @@ if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_conta
                 st.session_state["route_result"] = {
                     "start_pt": start_pt,
                     "end_pt": end_pt,
+                    "include_end_pt": include_end_pt,
                     "total_distance": result["total_distance"],
                     "total_time": result["total_time"],
                     "stops": final_stops,
@@ -317,7 +380,7 @@ if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_conta
             except Exception as e:
                 st.error(f"경로 계산 실패: {e}")
 
-# --- 6. 결과 표시 (요약 + 지도 + 체크리스트 + 티맵 바로가기) ---
+# --- 6. 결과 표시 (요약 + 카카오맵 전체경로 열기 + 지도 + 체크리스트) ---
 if "route_result" in st.session_state:
     res = st.session_state["route_result"]
     total_km = safe_float(res.get("total_distance"), 0.0) / 1000
@@ -328,6 +391,29 @@ if "route_result" in st.session_state:
     c1.metric("방문 지점", f"{len(res['stops'])}곳")
     c2.metric("총 이동거리", f"{total_km:.1f} km")
     c3.metric("예상 소요시간", f"약 {total_min}분")
+
+    # 카카오맵 전체 경로 바로 열기 버튼
+    kakao_links = make_kakaomap_route_links(
+        res["start_pt"],
+        res["stops"],
+        end_pt=res.get("end_pt"),
+        include_end_pt=res.get("include_end_pt", False),
+    )
+    if len(kakao_links) == 1:
+        st.link_button(
+            f"🗺️ 카카오맵에서 전체 경로 그대로 열기 ({kakao_links[0]['range']})",
+            kakao_links[0]["url"],
+            use_container_width=True,
+        )
+    elif len(kakao_links) > 1:
+        st.caption("ℹ️ 카카오맵은 한 번에 경유지 5개(총 7지점)까지 지원해 구간별로 나눠 열 수 있습니다.")
+        btn_cols = st.columns(len(kakao_links))
+        for col, lk in zip(btn_cols, kakao_links):
+            col.link_button(
+                f"🗺️ 카카오맵 구간 {lk['part']} ({lk['range']})",
+                lk["url"],
+                use_container_width=True,
+            )
 
     if res["stops"]:
         center_lat = sum(s["lat"] for s in res["stops"]) / len(res["stops"])
