@@ -15,6 +15,11 @@ st.set_page_config(
     layout="centered",
 )
 
+# --- TMAP App Key (하드코딩) ---
+# 3번째 글자가 대문자 I인지 소문자 l인지 스크린샷상 구분이 어려우니 인증 오류 시 해당 글자만 확인하세요.
+HARDCODED_TMAP_KEY = "P9IRybujnj2diDDjHtG8e4GY0y3FMsQp2p8QVQrZ"
+NAVER_APP_NAME = "bit-route.streamlit.app"
+
 
 # --- 1. 정류장 데이터 로드 ---
 @st.cache_data
@@ -50,9 +55,18 @@ def haversine_km(lat1, lon1, lat2, lon2):
     return 2 * R * math.asin(math.sqrt(a))
 
 
-def clean_kakao_name(name):
-    """카카오맵 URL 구분자(, /)가 이름에 섞여 경로가 깨지는 것을 방지"""
-    cleaned = re.sub(r"[,/]", " ", str(name)).strip()
+def wgs84_to_epsg3857(lon, lat):
+    """WGS84(경도, 위도) -> 네이버지도 웹 URL용 EPSG:3857(Web Mercator) 변환"""
+    r = 6378137.0
+    x = lon * (r * math.pi / 180.0)
+    lat_clamped = max(min(lat, 85.05112878), -85.05112878)
+    y = r * math.log(math.tan(math.pi / 4.0 + math.radians(lat_clamped) / 2.0))
+    return x, y
+
+
+def clean_map_name(name):
+    """지도 URL 구분자(, / :)가 이름에 섞여 경로가 깨지는 것을 방지"""
+    cleaned = re.sub(r"[,/:]", " ", str(name)).strip()
     return re.sub(r"\s+", " ", cleaned) or "지점"
 
 
@@ -62,16 +76,17 @@ def make_tmap_deeplink(name, lon, lat):
 
 
 def make_kakaomap_link(name, lon, lat):
-    encoded = quote(clean_kakao_name(name))
+    encoded = quote(clean_map_name(name))
     return f"https://map.kakao.com/link/to/{encoded},{lat},{lon}"
 
 
-def make_kakaomap_route_links(start_pt, ordered_stops, end_pt=None, include_end_pt=False):
-    """
-    카카오맵 공식 웹 길찾기 URL 생성 (/link/by/car/이름,위도,경도/...)
-    카카오맵은 경유지 최대 5개(출발+경유5+도착 = 총 7지점)까지 1회 전달 가능하므로
-    지점이 더 많으면 이어지는 구간으로 자동 분할해 버튼 목록을 반환.
-    """
+def make_navermap_link(name, lon, lat):
+    """네이버지도 앱 단일 목적지 자동차 길안내 (스마트폰 전용)"""
+    encoded = quote(clean_map_name(name))
+    return f"nmap://route/car?dlat={lat}&dlng={lon}&dname={encoded}&appname={quote(NAVER_APP_NAME)}"
+
+
+def build_route_points(start_pt, ordered_stops, end_pt=None, include_end_pt=False):
     points = [
         {"label": "출발", "name": start_pt["name"], "lat": start_pt["lat"], "lon": start_pt["lon"]}
     ]
@@ -89,11 +104,18 @@ def make_kakaomap_route_links(start_pt, ordered_stops, end_pt=None, include_end_
             "lat": end_pt["lat"],
             "lon": end_pt["lon"],
         })
+    return points
 
+
+def make_kakaomap_route_links(start_pt, ordered_stops, end_pt=None, include_end_pt=False):
+    """
+    카카오맵 공식 웹 길찾기 URL 생성 (/link/by/car/이름,위도,경도/...)
+    경유지 최대 5개(출발1 + 경유5 + 도착1 = 총 7지점)까지 지원하므로 초과 시 자동 분할.
+    """
+    points = build_route_points(start_pt, ordered_stops, end_pt, include_end_pt)
     if len(points) < 2:
         return []
 
-    # 한 링크당 최대 7개 지점 (출발 1 + 경유 5 + 도착 1)
     max_pts = 7
     links = []
     start_idx = 0
@@ -102,20 +124,83 @@ def make_kakaomap_route_links(start_pt, ordered_stops, end_pt=None, include_end_
         end_idx = min(start_idx + max_pts - 1, len(points) - 1)
         chunk = points[start_idx : end_idx + 1]
         segments = [
-            f"{quote(clean_kakao_name(p['name']))},{p['lat']},{p['lon']}"
+            f"{quote(clean_map_name(p['name']))},{p['lat']},{p['lon']}"
             for p in chunk
         ]
         url = "https://map.kakao.com/link/by/car/" + "/".join(segments)
-        label_range = f"{chunk[0]['label']} → {chunk[-1]['label']}"
         links.append({
             "part": part,
-            "range": label_range,
+            "range": f"{chunk[0]['label']} → {chunk[-1]['label']}",
             "url": url,
             "count": len(chunk),
         })
         start_idx = end_idx
         part += 1
+    return links
 
+
+def make_navermap_route_links(start_pt, ordered_stops, end_pt=None, include_end_pt=False):
+    """
+    네이버지도 경로 링크 생성 (앱 스킴 nmap:// + 웹 URL map.naver.com/p/directions/...)
+    경유지 최대 5개(출발1 + 경유5 + 도착1 = 총 7지점)까지 지원하므로 초과 시 자동 분할.
+    """
+    points = build_route_points(start_pt, ordered_stops, end_pt, include_end_pt)
+    if len(points) < 2:
+        return []
+
+    max_pts = 7
+    links = []
+    start_idx = 0
+    part = 1
+    while start_idx < len(points) - 1:
+        end_idx = min(start_idx + max_pts - 1, len(points) - 1)
+        chunk = points[start_idx : end_idx + 1]
+        s_pt = chunk[0]
+        e_pt = chunk[-1]
+        vias = chunk[1:-1]
+
+        # 1) 네이버지도 앱 URL 스킴 (공식, WGS84)
+        app_params = [
+            f"slat={s_pt['lat']}",
+            f"slng={s_pt['lon']}",
+            f"sname={quote(clean_map_name(s_pt['name']))}",
+            f"dlat={e_pt['lat']}",
+            f"dlng={e_pt['lon']}",
+            f"dname={quote(clean_map_name(e_pt['name']))}",
+        ]
+        for vi, vp in enumerate(vias, start=1):
+            app_params.extend([
+                f"v{vi}lat={vp['lat']}",
+                f"v{vi}lng={vp['lon']}",
+                f"v{vi}name={quote(clean_map_name(vp['name']))}",
+            ])
+        app_params.append(f"appname={quote(NAVER_APP_NAME)}")
+        app_url = "nmap://route/car?" + "&".join(app_params)
+
+        # 2) 네이버지도 웹 URL (EPSG:3857 내부 형식)
+        sx, sy = wgs84_to_epsg3857(s_pt["lon"], s_pt["lat"])
+        ex, ey = wgs84_to_epsg3857(e_pt["lon"], e_pt["lat"])
+        s_seg = f"{sx:.7f},{sy:.7f},{quote(clean_map_name(s_pt['name']))},,"
+        e_seg = f"{ex:.7f},{ey:.7f},{quote(clean_map_name(e_pt['name']))},,"
+        if vias:
+            via_segs = []
+            for vp in vias:
+                vx, vy = wgs84_to_epsg3857(vp["lon"], vp["lat"])
+                via_segs.append(f"{vx:.7f},{vy:.7f},{quote(clean_map_name(vp['name']))},,")
+            via_path = ":".join(via_segs)
+        else:
+            via_path = "-"
+        web_url = f"https://map.naver.com/p/directions/{s_seg}/{e_seg}/{via_path}/car"
+
+        links.append({
+            "part": part,
+            "range": f"{s_pt['label']} → {e_pt['label']}",
+            "app_url": app_url,
+            "web_url": web_url,
+            "count": len(chunk),
+        })
+        start_idx = end_idx
+        part += 1
     return links
 
 
@@ -152,10 +237,16 @@ def call_tmap_optimization(app_key, start_pt, end_pt, via_stops):
         "viaPoints": via_points,
     }
 
+    # 앱키 앞뒤 공백이나 복사 시 딸려온 한글('재발급' 등) 자동 제거
+    m_key = re.search(r"[A-Za-z0-9_\-]{20,}", str(app_key))
+    clean_key = m_key.group(0) if m_key else str(app_key).strip()
+    if not clean_key.isascii():
+        raise RuntimeError("TMAP App Key에 영문/숫자 외의 문자(한글 등)가 포함되어 있습니다. 키 값만 정확히 입력해 주세요.")
+
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
-        "appKey": app_key,
+        "appKey": clean_key,
     }
 
     resp = requests.post(url, headers=headers, json=payload, timeout=20)
@@ -208,19 +299,22 @@ def call_tmap_optimization(app_key, start_pt, end_pt, via_stops):
 st.title("🚌 정류장 장애처리 최적 경로")
 st.caption(f"등록 가능 정류장: {len(stops_db):,}개 (쉼터·테스트 제외, 4자리 모바일 번호 기준)")
 
+# Secrets가 있으면 우선 사용하고, 없으면 상단 HARDCODED_TMAP_KEY 자동 사용
 default_key = ""
 try:
     default_key = st.secrets.get("TMAP_APP_KEY", "")
 except Exception:
     default_key = ""
+if not default_key:
+    default_key = HARDCODED_TMAP_KEY
 
 with st.sidebar:
     st.header("⚙️ 설정")
     app_key = st.text_input(
-        "TMAP App Key",
+        "TMAP App Key (기본값 자동 적용)",
         value=default_key,
         type="password",
-        help="SK open API에서 발급받은 TMAP App Key를 입력하세요.",
+        help="코드에 기본 키가 들어가 있어 별도 입력 없이 바로 사용할 수 있습니다.",
     )
     st.divider()
     st.subheader("출발지 좌표 (기본: 성남시청)")
@@ -334,7 +428,7 @@ if matched_stops:
 # --- 5. 최적화 실행 ---
 if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_container_width=True):
     if not app_key:
-        st.error("왼쪽 사이드바(⚙️ 설정)에 TMAP App Key를 입력하거나 Secrets에 등록해 주세요.")
+        st.error("TMAP App Key가 비어 있습니다. 코드 상단 HARDCODED_TMAP_KEY 또는 사이드바 설정을 확인해 주세요.")
     elif len(matched_stops) < 2:
         st.error("최소 2개 이상의 정류장을 등록해 주세요.")
     elif len(matched_stops) > 20:
@@ -380,7 +474,7 @@ if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_conta
             except Exception as e:
                 st.error(f"경로 계산 실패: {e}")
 
-# --- 6. 결과 표시 (요약 + 카카오맵 전체경로 열기 + 지도 + 체크리스트) ---
+# --- 6. 결과 표시 (요약 + 카카오맵/네이버지도 경로 열기 + 지도 + 체크리스트) ---
 if "route_result" in st.session_state:
     res = st.session_state["route_result"]
     total_km = safe_float(res.get("total_distance"), 0.0) / 1000
@@ -392,28 +486,72 @@ if "route_result" in st.session_state:
     c2.metric("총 이동거리", f"{total_km:.1f} km")
     c3.metric("예상 소요시간", f"약 {total_min}분")
 
-    # 카카오맵 전체 경로 바로 열기 버튼
     kakao_links = make_kakaomap_route_links(
         res["start_pt"],
         res["stops"],
         end_pt=res.get("end_pt"),
         include_end_pt=res.get("include_end_pt", False),
     )
+    naver_links = make_navermap_route_links(
+        res["start_pt"],
+        res["stops"],
+        end_pt=res.get("end_pt"),
+        include_end_pt=res.get("include_end_pt", False),
+    )
+
+    if len(kakao_links) > 1 or len(naver_links) > 1:
+        st.caption("ℹ️ 카카오맵·네이버지도 모두 한 번에 경유지 5개(총 7지점)까지 지원해 구간별로 자동 분할됩니다.")
+
+    # 카카오맵 전체 경로 (웹)
     if len(kakao_links) == 1:
         st.link_button(
-            f"🗺️ 카카오맵에서 전체 경로 그대로 열기 ({kakao_links[0]['range']})",
+            f"🟡 카카오맵 웹 경로 열기 ({kakao_links[0]['range']})",
             kakao_links[0]["url"],
             use_container_width=True,
         )
     elif len(kakao_links) > 1:
-        st.caption("ℹ️ 카카오맵은 한 번에 경유지 5개(총 7지점)까지 지원해 구간별로 나눠 열 수 있습니다.")
-        btn_cols = st.columns(len(kakao_links))
-        for col, lk in zip(btn_cols, kakao_links):
+        k_cols = st.columns(len(kakao_links))
+        for col, lk in zip(k_cols, kakao_links):
             col.link_button(
-                f"🗺️ 카카오맵 구간 {lk['part']} ({lk['range']})",
+                f"🟡 카카오맵 구간 {lk['part']} ({lk['range']})",
                 lk["url"],
                 use_container_width=True,
             )
+
+    # 네이버지도 전체 경로 (웹)
+    if len(naver_links) == 1:
+        st.link_button(
+            f"🟢 네이버지도 웹 경로 열기 ({naver_links[0]['range']})",
+            naver_links[0]["web_url"],
+            use_container_width=True,
+        )
+    elif len(naver_links) > 1:
+        nw_cols = st.columns(len(naver_links))
+        for col, lk in zip(nw_cols, naver_links):
+            col.link_button(
+                f"🟢 네이버 웹 구간 {lk['part']} ({lk['range']})",
+                lk["web_url"],
+                use_container_width=True,
+            )
+
+    # 네이버지도 앱 전용 경로 (스마트폰용 nmap:// 스킴)
+    if naver_links:
+        btn_items = []
+        for lk in naver_links:
+            lbl = (
+                f"네이버 앱으로 바로 열기 ({lk['range']})"
+                if len(naver_links) == 1
+                else f"네이버 앱 구간 {lk['part']} ({lk['range']})"
+            )
+            btn_items.append(
+                f'<a href="{lk["app_url"]}" style="flex:1;min-width:160px;text-align:center;'
+                f'padding:9px 12px;background:#03C75A;color:white;border-radius:8px;'
+                f'text-decoration:none;font-size:14px;font-weight:600;">📱 {lbl}</a>'
+            )
+        st.markdown(
+            f'<div style="display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 12px 0;">{"".join(btn_items)}</div>',
+            unsafe_allow_html=True,
+        )
 
     if res["stops"]:
         center_lat = sum(s["lat"] for s in res["stops"]) / len(res["stops"])
@@ -454,7 +592,7 @@ if "route_result" in st.session_state:
     st.subheader("📍 최적 방문 순서")
     for idx, s in enumerate(res["stops"], start=1):
         with st.container(border=True):
-            col_chk, col_info, col_btn = st.columns([0.6, 3.4, 2.0])
+            col_chk, col_info, col_btn = st.columns([0.5, 3.0, 2.5])
             done = col_chk.checkbox("", key=f"done_{idx}_{s['mobile']}")
             title = f"**{idx}. [{s['mobile']}] {s['name']}**"
             if done:
@@ -464,12 +602,18 @@ if "route_result" in st.session_state:
 
             tmap_url = make_tmap_deeplink(s["name"], s["lon"], s["lat"])
             kakao_url = make_kakaomap_link(s["name"], s["lon"], s["lat"])
+            naver_url = make_navermap_link(s["name"], s["lon"], s["lat"])
             col_btn.markdown(
-                f'<a href="{tmap_url}" style="display:inline-block;padding:6px 10px;'
+                f'<div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">'
+                f'<a href="{tmap_url}" style="display:inline-block;padding:6px 9px;'
                 f'background:#2563EB;color:white;border-radius:6px;text-decoration:none;'
-                f'font-size:13px;font-weight:600;margin-right:4px;">티맵</a>'
-                f'<a href="{kakao_url}" target="_blank" style="display:inline-block;padding:6px 10px;'
+                f'font-size:12px;font-weight:600;">티맵</a>'
+                f'<a href="{kakao_url}" target="_blank" style="display:inline-block;padding:6px 9px;'
                 f'background:#FEE500;color:#191919;border-radius:6px;text-decoration:none;'
-                f'font-size:13px;font-weight:600;">카카오</a>',
+                f'font-size:12px;font-weight:600;">카카오</a>'
+                f'<a href="{naver_url}" style="display:inline-block;padding:6px 9px;'
+                f'background:#03C75A;color:white;border-radius:6px;text-decoration:none;'
+                f'font-size:12px;font-weight:600;">네이버</a>'
+                f'</div>',
                 unsafe_allow_html=True,
             )
