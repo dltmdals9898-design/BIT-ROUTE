@@ -15,6 +15,7 @@ st.set_page_config(
     layout="centered",
 )
 
+
 # --- 1. 정류장 데이터 로드 ---
 @st.cache_data
 def load_stops():
@@ -23,6 +24,21 @@ def load_stops():
 
 
 stops_db = load_stops()
+
+# 세션 상태 초기화
+if "selected_codes" not in st.session_state:
+    st.session_state["selected_codes"] = []
+if "feedback" not in st.session_state:
+    st.session_state["feedback"] = None  # ("success" | "warning" | "error", msg)
+
+
+def safe_float(val, default=0.0):
+    try:
+        if val is None or val == "":
+            return default
+        return float(val)
+    except (ValueError, TypeError):
+        return default
 
 
 def haversine_km(lat1, lon1, lat2, lon2):
@@ -89,13 +105,13 @@ def call_tmap_optimization(app_key, start_pt, end_pt, via_stops):
 
     data = resp.json()
     props = data.get("properties", {})
-    total_distance = props.get("totalDistance", 0)
-    total_time = props.get("totalTime", 0)
+    total_distance = safe_float(props.get("totalDistance"), 0.0)
+    total_time = safe_float(props.get("totalTime"), 0.0)
 
-    # features에서 Point(방문 순서)와 LineString(경로선) 추출
     ordered_stops = []
     route_coords = []
     stop_lookup = {s["mobile"]: s for s in via_stops}
+    seen_codes = set()
 
     for feat in data.get("features", []):
         geom = feat.get("geometry", {})
@@ -103,23 +119,23 @@ def call_tmap_optimization(app_key, start_pt, end_pt, via_stops):
         gtype = geom.get("type")
 
         if gtype == "Point":
-            ptype = fprop.get("pointType", "")
-            # B1, B2, ... 가 경유지
+            ptype = str(fprop.get("pointType", ""))
             if ptype.startswith("B"):
                 vid = str(fprop.get("viaPointId", "")).strip()
-                # TMAP이 "[1] 7253" 형태로 접두어를 붙이는 경우 대비
-                m = re.search(r"(\d{4})", vid)
+                vname = str(fprop.get("viaPointName", "")).strip()
+                m = re.search(r"(\d{4})", vid) or re.search(r"\[(\d{4})\]", vname)
                 code = m.group(1) if m else vid
-                if code in stop_lookup:
+                if code in stop_lookup and code not in seen_codes:
+                    seen_codes.add(code)
                     item = dict(stop_lookup[code])
                     item["arrive_time"] = fprop.get("arriveTime", "")
-                    item["leg_time"] = int(fprop.get("time", 0))
-                    item["leg_distance"] = int(fprop.get("distance", 0))
+                    item["leg_time"] = int(safe_float(fprop.get("time"), 0.0))
+                    item["leg_distance"] = int(safe_float(fprop.get("distance"), 0.0))
                     ordered_stops.append(item)
         elif gtype == "LineString":
             for coord in geom.get("coordinates", []):
-                # GeoJSON은 [lon, lat] -> Folium은 [lat, lon]
-                route_coords.append([coord[1], coord[0]])
+                if len(coord) >= 2:
+                    route_coords.append([safe_float(coord[1]), safe_float(coord[0])])
 
     return {
         "total_distance": total_distance,
@@ -131,9 +147,8 @@ def call_tmap_optimization(app_key, start_pt, end_pt, via_stops):
 
 # --- 2. 화면 UI ---
 st.title("🚌 정류장 장애처리 최적 경로")
-st.caption(f"등록 정류장: {len(stops_db):,}개 (쉼터·테스트 제외, 4자리 모바일 번호 기준)")
+st.caption(f"등록 가능 정류장: {len(stops_db):,}개 (쉼터·테스트 제외, 4자리 모바일 번호 기준)")
 
-# API 키 로드 (Streamlit Secrets 우선, 없으면 사이드바 입력)
 default_key = ""
 try:
     default_key = st.secrets.get("TMAP_APP_KEY", "")
@@ -149,10 +164,10 @@ with st.sidebar:
         help="SK open API에서 발급받은 TMAP App Key를 입력하세요.",
     )
     st.divider()
-    st.subheader("출발지 좌표 (기본: 탄천종합운동장)")
-    start_name = st.text_input("출발지 이름", value="탄천종합운동장(출발)")
-    start_lat = st.number_input("출발 위도", value=37.411442, format="%.6f")
-    start_lon = st.number_input("출발 경도", value=127.121306, format="%.6f")
+    st.subheader("출발지 좌표 (기본: 성남시청)")
+    start_name = st.text_input("출발지 이름", value="성남시청(출발)")
+    start_lat = st.number_input("출발 위도", value=37.4200, format="%.6f")
+    start_lon = st.number_input("출발 경도", value=127.1265, format="%.6f")
 
     st.subheader("도착지 설정")
     end_mode = st.radio(
@@ -163,36 +178,111 @@ with st.sidebar:
     custom_end_lat = st.number_input("도착 위도", value=37.4200, format="%.6f", disabled=(end_mode != "직접 지정"))
     custom_end_lon = st.number_input("도착 경도", value=127.1265, format="%.6f", disabled=(end_mode != "직접 지정"))
 
-# --- 3. 정류장 번호 입력 ---
-raw_input = st.text_area(
-    "오늘 방문할 4자리 모바일 번호 입력 (줄바꿈, 쉼표, 띄어쓰기 모두 가능)",
-    placeholder="예시:\n7253, 7080, 6117\n5115 7151 7404 7367 5120",
-    height=110,
-)
+# --- 3. 정류장 번호 하나씩 등록 (엔터 또는 등록 버튼) ---
+with st.form("add_stop_form", clear_on_submit=True):
+    col_in, col_btn = st.columns([3.5, 1.2])
+    code_input = col_in.text_input(
+        "모바일 번호 입력",
+        placeholder="4자리 번호 입력 (예: 7253)",
+        label_visibility="collapsed",
+        max_chars=10,
+    )
+    submitted = col_btn.form_submit_button("등록", type="primary", use_container_width=True)
 
-# 4자리 숫자 자동 추출 (중복 입력 제거, 입력 순서 유지)
-input_codes = list(dict.fromkeys(re.findall(r"\b\d{4}\b", raw_input)))
-matched_stops = [stops_db[c] for c in input_codes if c in stops_db]
-missing_codes = [c for c in input_codes if c not in stops_db]
+    if submitted:
+        cleaned = code_input.strip()
+        m = re.search(r"\b(\d{4})\b", cleaned)
+        if not m:
+            st.session_state["feedback"] = ("error", f"4자리 모바일 번호를 입력해 주세요. (입력값: '{cleaned}')")
+        else:
+            code = m.group(1)
+            if code not in stops_db:
+                st.session_state["feedback"] = ("error", f"[{code}] 목록에 없는 정류장 번호입니다.")
+            elif code in st.session_state["selected_codes"]:
+                stop = stops_db[code]
+                st.session_state["feedback"] = ("warning", f"[{code}] {stop['name']} 은(는) 이미 등록되어 있습니다.")
+            elif len(st.session_state["selected_codes"]) >= 20:
+                st.session_state["feedback"] = ("warning", "한 번에 최대 20개까지만 등록할 수 있습니다.")
+            else:
+                st.session_state["selected_codes"].append(code)
+                stop = stops_db[code]
+                st.session_state["feedback"] = ("success", f"[{code}] {stop['name']} 반영되었습니다.")
 
-if missing_codes:
-    st.warning(f"목록에 없는 번호 ({len(missing_codes)}건): {', '.join(missing_codes)}")
+# 여러 번호 한 번에 붙여넣기 (보조 기능)
+with st.expander("📋 여러 번호 한 번에 붙여넣기"):
+    with st.form("bulk_add_form", clear_on_submit=True):
+        bulk_text = st.text_area(
+            "번호 여러 개 입력",
+            placeholder="7253, 7080, 6117 처럼 복사해서 붙여넣기",
+            height=80,
+            label_visibility="collapsed",
+        )
+        bulk_submit = st.form_submit_button("일괄 등록", use_container_width=True)
+        if bulk_submit:
+            codes = list(dict.fromkeys(re.findall(r"\b\d{4}\b", bulk_text)))
+            added = []
+            missing = []
+            for c in codes:
+                if c not in stops_db:
+                    missing.append(c)
+                elif c not in st.session_state["selected_codes"] and len(st.session_state["selected_codes"]) < 20:
+                    st.session_state["selected_codes"].append(c)
+                    added.append(f"{c}({stops_db[c]['name']})")
+            if added:
+                msg = f"{len(added)}개 반영되었습니다: " + ", ".join(added)
+                if missing:
+                    msg += f" / 없는 번호: {', '.join(missing)}"
+                st.session_state["feedback"] = ("success", msg)
+            elif missing:
+                st.session_state["feedback"] = ("error", f"목록에 없는 번호입니다: {', '.join(missing)}")
+            else:
+                st.session_state["feedback"] = ("warning", "새로 추가할 번호가 없습니다.")
+
+# 반영/오류 알림 표시
+if st.session_state["feedback"]:
+    level, msg = st.session_state["feedback"]
+    if level == "success":
+        st.success(f"✅ {msg}")
+    elif level == "warning":
+        st.warning(f"⚠️ {msg}")
+    else:
+        st.error(f"❌ {msg}")
+
+# --- 4. 등록된 정류장 목록 (개별 제거 / 전체 삭제) ---
+selected_codes = st.session_state["selected_codes"]
+matched_stops = [stops_db[c] for c in selected_codes if c in stops_db]
 
 if matched_stops:
-    st.info(f"인식된 정류장 **{len(matched_stops)}개**: " + ", ".join([f"{s['mobile']}({s['name']})" for s in matched_stops]))
+    h_col, clr_col = st.columns([3.5, 1.2])
+    h_col.subheader(f"📝 등록된 정류장 ({len(matched_stops)}개)")
+    if clr_col.button("전체 삭제", use_container_width=True):
+        st.session_state["selected_codes"] = []
+        st.session_state["feedback"] = ("warning", "등록된 정류장을 모두 삭제했습니다.")
+        st.session_state.pop("route_result", None)
+        st.rerun()
 
-# --- 4. 최적화 실행 ---
+    for idx, s in enumerate(matched_stops, start=1):
+        with st.container(border=True):
+            c_info, c_del = st.columns([4.2, 1.0])
+            addr_txt = f" · {s['addr']}" if s["addr"] else ""
+            c_info.markdown(f"**{idx}. [{s['mobile']}] {s['name']}**{addr_txt}")
+            if c_del.button("제거", key=f"remove_{s['mobile']}", use_container_width=True):
+                st.session_state["selected_codes"].remove(s["mobile"])
+                st.session_state["feedback"] = ("warning", f"[{s['mobile']}] {s['name']} 제거되었습니다.")
+                st.session_state.pop("route_result", None)
+                st.rerun()
+
+# --- 5. 최적화 실행 ---
 if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_container_width=True):
     if not app_key:
         st.error("왼쪽 사이드바(⚙️ 설정)에 TMAP App Key를 입력하거나 Secrets에 등록해 주세요.")
     elif len(matched_stops) < 2:
-        st.error("최소 2개 이상의 정류장 번호를 입력해 주세요.")
+        st.error("최소 2개 이상의 정류장을 등록해 주세요.")
     elif len(matched_stops) > 20:
         st.error("한 번에 최대 20개까지 최적화할 수 있습니다.")
     else:
         start_pt = {"name": start_name, "lat": start_lat, "lon": start_lon}
 
-        # 도착지 결정
         if end_mode == "출발지로 복귀":
             end_pt = {"name": f"{start_name}(복귀)", "lat": start_lat, "lon": start_lon}
             via_list = matched_stops
@@ -202,7 +292,6 @@ if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_conta
             via_list = matched_stops
             last_stop = None
         else:
-            # 가장 먼 정류장을 도착지로 자동 설정
             farthest = max(
                 matched_stops,
                 key=lambda s: haversine_km(start_lat, start_lon, s["lat"], s["lon"]),
@@ -228,23 +317,27 @@ if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_conta
             except Exception as e:
                 st.error(f"경로 계산 실패: {e}")
 
-# --- 5. 결과 표시 (요약 + 지도 + 체크리스트 + 티맵 바로가기) ---
+# --- 6. 결과 표시 (요약 + 지도 + 체크리스트 + 티맵 바로가기) ---
 if "route_result" in st.session_state:
     res = st.session_state["route_result"]
-    total_km = float(res["total_distance"] or 0) / 1000
-    total_min = round(float(res["total_time"] or 0) / 60)
+    total_km = safe_float(res.get("total_distance"), 0.0) / 1000
+    total_min = round(safe_float(res.get("total_time"), 0.0) / 60)
 
+    st.divider()
     c1, c2, c3 = st.columns(3)
     c1.metric("방문 지점", f"{len(res['stops'])}곳")
     c2.metric("총 이동거리", f"{total_km:.1f} km")
     c3.metric("예상 소요시간", f"약 {total_min}분")
 
-    # 지도 표시
-    center_lat = sum(s["lat"] for s in res["stops"]) / len(res["stops"])
-    center_lon = sum(s["lon"] for s in res["stops"]) / len(res["stops"])
+    if res["stops"]:
+        center_lat = sum(s["lat"] for s in res["stops"]) / len(res["stops"])
+        center_lon = sum(s["lon"] for s in res["stops"]) / len(res["stops"])
+    else:
+        center_lat = res["start_pt"]["lat"]
+        center_lon = res["start_pt"]["lon"]
+
     m = folium.Map(location=[center_lat, center_lon], zoom_start=13)
 
-    # 출발지 마커
     folium.Marker(
         [res["start_pt"]["lat"], res["start_pt"]["lon"]],
         popup=res["start_pt"]["name"],
@@ -252,11 +345,9 @@ if "route_result" in st.session_state:
         icon=folium.Icon(color="green", icon="play"),
     ).add_to(m)
 
-    # 경로선
     if res["route_coords"]:
         folium.PolyLine(res["route_coords"], color="#2563EB", weight=4, opacity=0.8).add_to(m)
 
-    # 번호 마커
     for idx, s in enumerate(res["stops"], start=1):
         folium.Marker(
             [s["lat"], s["lon"]],
@@ -274,7 +365,6 @@ if "route_result" in st.session_state:
 
     st_folium(m, width=None, height=380, returned_objects=[])
 
-    # 방문 순서 카드 + 원터치 내비 버튼
     st.subheader("📍 최적 방문 순서")
     for idx, s in enumerate(res["stops"], start=1):
         with st.container(border=True):
