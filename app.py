@@ -1,4 +1,4 @@
-import json
+mport json
 import math
 import re
 from datetime import datetime, timedelta, timezone
@@ -23,7 +23,14 @@ DEFAULT_START_LAT = 37.410498   # stops.json 7361번(탄천종합운동장, 야�
 DEFAULT_START_LON = 127.122201  # stops.json 7361번(127.1222005) 반올림
 NAVER_APP_NAME = "bit-route.streamlit.app"
 
-MAX_STOPS = 20
+MAX_REGISTER_STOPS = 60  # 전체 목록 등록 한도 (팀 분리 후 각 팀별 20개 이하로 최적화)
+MAX_ROUTE_STOPS = 20     # TMAP 경유지 최적화 1회 호출 최대 한도
+
+TEAM_INFO = {
+    "all": {"name": "전체", "desc": "전체 등록 정류장"},
+    "sw": {"name": "수정·중원팀", "desc": "수정구(5) · 중원구(6) 전담"},
+    "bd": {"name": "분당팀", "desc": "분당구(7) 전담"},
+}
 
 DATE_PATTERN = re.compile(r"\d{2,4}\s*[.\-/]\s*\d{1,2}(?:\s*[.\-/]\s*\d{1,2})?\s*\.?")
 NET_PATTERN = re.compile(r"(LTE|5G|CDMA|유선|SKT|LGU|LG\s*U\+|KT\s*\()", re.IGNORECASE)
@@ -49,6 +56,61 @@ if "stop_meta" not in st.session_state:
     st.session_state["stop_meta"] = {}
 if "feedback" not in st.session_state:
     st.session_state["feedback"] = None
+if "split_mode" not in st.session_state:
+    st.session_state["split_mode"] = False
+if "selected_team" not in st.session_state:
+    st.session_state["selected_team"] = None  # "sw" | "bd" | None
+if "route_results" not in st.session_state:
+    st.session_state["route_results"] = {}  # key: "all" | "sw" | "bd"
+
+
+def get_district(code):
+    """4자리 모바일 번호 첫 자리로 권역 판별"""
+    c = str(code or "").strip()
+    if len(c) == 5 and c.startswith("0"):
+        c = c[1:]
+    if c.startswith("5"):
+        return "수정구"
+    if c.startswith("6"):
+        return "중원구"
+    if c.startswith("7"):
+        return "분당구"
+    return "기타"
+
+
+def get_team_key(code):
+    """4자리 모바일 번호 첫 자리로 전담 팀 구분 (5·6 -> sw, 7 -> bd)"""
+    district = get_district(code)
+    if district in ("수정구", "중원구"):
+        return "sw"
+    if district == "분당구":
+        return "bd"
+    return "other"
+
+
+def split_stops_by_team(stops_list):
+    """정류장 리스트를 수정·중원팀(5·6), 분당팀(7), 기타로 분리"""
+    sw_stops = []
+    bd_stops = []
+    other_stops = []
+    for s in stops_list:
+        tk = get_team_key(s["mobile"])
+        if tk == "sw":
+            sw_stops.append(s)
+        elif tk == "bd":
+            bd_stops.append(s)
+        else:
+            other_stops.append(s)
+    return sw_stops, bd_stops, other_stops
+
+
+def invalidate_routes_for_code(code):
+    """정류장 추가/삭제 시 영향받는 팀 및 전체 캐시 결과 무효화"""
+    results = st.session_state.get("route_results", {})
+    results.pop("all", None)
+    tk = get_team_key(code)
+    if tk in ("sw", "bd"):
+        results.pop(tk, None)
 
 
 def safe_float(val, default=0.0):
@@ -105,7 +167,6 @@ def classify_extra_fields(fields):
         elif MOUNT_PATTERN.fullmatch(tok):
             meta.setdefault("mount", tok)
         elif MNG_LINE_PATTERN.fullmatch(tok):
-            # 관리번호로 추정되는 짧은 숫자 라인은 무시
             continue
         else:
             leftovers.append(tok)
@@ -155,18 +216,16 @@ def parse_fault_or_codes(raw_text, stops_dict):
                     if meta:
                         meta_map[found_code] = meta
             else:
-                # 유효 번호를 못 찾은 행에서 날짜가 아닌 0xxxx/xxxx 미등록 코드 체크
                 scrubbed = DATE_PATTERN.sub(" ", ln)
                 for m in re.finditer(r"(?<!\d)0?(\d{4})(?!\d)", scrubbed):
                     c = m.group(1)
                     if c not in stops_dict and c not in missing:
-                        # 5자리 0xxxx이거나 일반 숫자 입력인 경우에만 미등록 표시
                         raw_tok = m.group(0)
                         if raw_tok.startswith("0") or len(cols) <= 2:
                             missing.append(c)
         return matched, missing, meta_map, "tsv"
 
-    # 2) 세로형 장애 내역 감지 (0xxxx 단독 줄 또는 장비/통신 키워드 포함)
+    # 2) 세로형 장애 내역 감지
     is_vertical_report = any(
         re.fullmatch(r"0\d{4}", ln)
         or NET_PATTERN.search(ln)
@@ -191,7 +250,6 @@ def parse_fault_or_codes(raw_text, stops_dict):
             for pos, (line_idx, code) in enumerate(anchors):
                 next_anchor_idx = anchors[pos + 1][0] if pos + 1 < len(anchors) else len(lines)
                 block_end = next_anchor_idx
-                # 다음 정류장 번호 바로 위 줄이 짧은 숫자면 다음 항목의 관리번호로 보고 제외
                 if pos + 1 < len(anchors) and next_anchor_idx - 1 > line_idx:
                     prev_ln = lines[next_anchor_idx - 1]
                     if MNG_LINE_PATTERN.fullmatch(prev_ln):
@@ -208,7 +266,6 @@ def parse_fault_or_codes(raw_text, stops_dict):
                     if meta:
                         meta_map[code] = meta
 
-            # 0xxxx 형태인데 stops_db에 없는 번호만 미등록 후보로 검출 (관리번호·날짜 제외)
             missing = []
             for idx, ln in enumerate(lines):
                 if idx in mng_line_indices:
@@ -220,7 +277,7 @@ def parse_fault_or_codes(raw_text, stops_dict):
 
             return matched, missing, meta_map, "vertical"
 
-    # 3) 일반 번호 목록 (쉼표/띄어쓰기/줄바꿈 혼용, 4자리 및 0xxxx 5자리 모두 허용)
+    # 3) 일반 번호 목록
     scrubbed = DATE_PATTERN.sub(" ", raw_text)
     codes = list(dict.fromkeys(re.findall(r"(?<!\d)0?(\d{4})(?!\d)", scrubbed)))
     matched = [c for c in codes if c in stops_dict]
@@ -228,8 +285,11 @@ def parse_fault_or_codes(raw_text, stops_dict):
     return matched, missing, {}, "plain"
 
 
-def format_meta_line(stop, meta):
-    parts = [f"관리번호 {stop['mng_no']}"]
+def format_meta_line(stop, meta, include_district=True):
+    parts = []
+    if include_district:
+        parts.append(get_district(stop["mobile"]))
+    parts.append(f"관리번호 {stop['mng_no']}")
     if stop.get("addr"):
         parts.append(stop["addr"])
     if meta:
@@ -295,10 +355,7 @@ def build_route_points(start_pt, ordered_stops, end_pt=None, include_end_pt=Fals
 
 
 def make_kakaomap_route_links(start_pt, ordered_stops, end_pt=None, include_end_pt=False):
-    """
-    카카오맵 공식 웹 길찾기 URL 생성 (/link/by/car/이름,위도,경도/...)
-    경유지 최대 5개(출발1 + 경유5 + 도착1 = 총 7지점)까지 지원하므로 초과 시 자동 분할.
-    """
+    """카카오맵 공식 웹 길찾기 URL 생성 (경유지 최대 5개, 총 7지점 초과 시 자동 분할)"""
     points = build_route_points(start_pt, ordered_stops, end_pt, include_end_pt)
     if len(points) < 2:
         return []
@@ -327,10 +384,7 @@ def make_kakaomap_route_links(start_pt, ordered_stops, end_pt=None, include_end_
 
 
 def make_navermap_route_links(start_pt, ordered_stops, end_pt=None, include_end_pt=False):
-    """
-    네이버지도 경로 링크 생성 (앱 스킴 nmap:// + 웹 URL map.naver.com/p/directions/...)
-    경유지 최대 5개(출발1 + 경유5 + 도착1 = 총 7지점)까지 지원하므로 초과 시 자동 분할.
-    """
+    """네이버지도 경로 링크 생성 (앱 스킴 nmap:// + 웹 URL map.naver.com/p/directions/...)"""
     points = build_route_points(start_pt, ordered_stops, end_pt, include_end_pt)
     if len(points) < 2:
         return []
@@ -346,7 +400,6 @@ def make_navermap_route_links(start_pt, ordered_stops, end_pt=None, include_end_
         e_pt = chunk[-1]
         vias = chunk[1:-1]
 
-        # 1) 네이버지도 앱 URL 스킴 (공식, WGS84)
         app_params = [
             f"slat={s_pt['lat']}",
             f"slng={s_pt['lon']}",
@@ -364,7 +417,6 @@ def make_navermap_route_links(start_pt, ordered_stops, end_pt=None, include_end_
         app_params.append(f"appname={quote(NAVER_APP_NAME)}")
         app_url = "nmap://route/car?" + "&".join(app_params)
 
-        # 2) 네이버지도 웹 URL (EPSG:3857 내부 형식)
         sx, sy = wgs84_to_epsg3857(s_pt["lon"], s_pt["lat"])
         ex, ey = wgs84_to_epsg3857(e_pt["lon"], e_pt["lat"])
         s_seg = f"{sx:.7f},{sy:.7f},{quote(clean_map_name(s_pt['name']))},,"
@@ -480,9 +532,40 @@ def call_tmap_optimization(app_key, start_pt, end_pt, via_stops):
     }
 
 
+def render_single_stop_links(stop):
+    tmap_url = make_tmap_deeplink(stop["name"], stop["lon"], stop["lat"])
+    kakao_url = make_kakaomap_link(stop["name"], stop["lon"], stop["lat"])
+    naver_url = make_navermap_link(stop["name"], stop["lon"], stop["lat"])
+    return (
+        f'<div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">'
+        f'<a href="{tmap_url}" style="display:inline-block;padding:6px 9px;'
+        f'background:#2563EB;color:white;border-radius:6px;text-decoration:none;'
+        f'font-size:12px;font-weight:600;">티맵</a>'
+        f'<a href="{kakao_url}" target="_blank" style="display:inline-block;padding:6px 9px;'
+        f'background:#FEE500;color:#191919;border-radius:6px;text-decoration:none;'
+        f'font-size:12px;font-weight:600;">카카오</a>'
+        f'<a href="{naver_url}" style="display:inline-block;padding:6px 9px;'
+        f'background:#03C75A;color:white;border-radius:6px;text-decoration:none;'
+        f'font-size:12px;font-weight:600;">네이버</a>'
+        f'</div>'
+    )
+
+
+def remove_stop_action(mobile, name):
+    if mobile in st.session_state["selected_codes"]:
+        st.session_state["selected_codes"].remove(mobile)
+    st.session_state["stop_meta"].pop(mobile, None)
+    st.session_state["feedback"] = ("warning", f"[{mobile}] {name} 제거되었습니다.")
+    invalidate_routes_for_code(mobile)
+    st.rerun()
+
+
 # --- 2. 화면 UI ---
 st.title("🚌 정류장 장애처리 최적 경로")
-st.caption(f"등록 가능 정류장: {len(stops_db):,}개 (쉼터·테스트 제외, 05081 / 5081 모두 입력 가능)")
+st.caption(
+    f"등록 가능 정류장: {len(stops_db):,}개 · "
+    "5=수정구, 6=중원구, 7=분당구 (05081 / 5081 모두 입력 가능)"
+)
 
 secrets_key = ""
 try:
@@ -527,7 +610,7 @@ with st.sidebar:
     custom_end_lat = st.number_input("도착 위도", value=DEFAULT_START_LAT, format="%.6f", disabled=(end_mode != "직접 지정"))
     custom_end_lon = st.number_input("도착 경도", value=DEFAULT_START_LON, format="%.6f", disabled=(end_mode != "직접 지정"))
 
-# --- 3. 입력 탭 (기존 1개씩 등록 + 장애내역 붙여넣기) ---
+# --- 3. 입력 탭 (1개씩 등록 + 장애내역 붙여넣기) ---
 tab_single, tab_bulk = st.tabs(["🔢 번호 1개씩 등록", "📋 장애내역 · 여러 번호 붙여넣기"])
 
 with tab_single:
@@ -553,15 +636,22 @@ with tab_single:
                 elif code in st.session_state["selected_codes"]:
                     stop = stops_db[code]
                     st.session_state["feedback"] = ("warning", f"[{code}] {stop['name']} 은(는) 이미 등록되어 있습니다.")
-                elif len(st.session_state["selected_codes"]) >= MAX_STOPS:
-                    st.session_state["feedback"] = ("warning", f"한 번에 최대 {MAX_STOPS}개까지만 등록할 수 있습니다.")
+                elif len(st.session_state["selected_codes"]) >= MAX_REGISTER_STOPS:
+                    st.session_state["feedback"] = ("warning", f"전체 목록은 최대 {MAX_REGISTER_STOPS}개까지 등록할 수 있습니다.")
                 else:
                     st.session_state["selected_codes"].append(code)
+                    invalidate_routes_for_code(code)
                     stop = stops_db[code]
-                    st.session_state["feedback"] = ("success", f"[{code}] {stop['name']} 반영되었습니다.")
+                    district = get_district(code)
+                    tk = get_team_key(code)
+                    team_tag = f" → {TEAM_INFO[tk]['name']}" if tk in TEAM_INFO else ""
+                    st.session_state["feedback"] = ("success", f"[{code}] {stop['name']} ({district}{team_tag}) 반영되었습니다.")
 
 with tab_bulk:
-    st.caption("세로형 장애 내역(관리번호·0xxxx·정류장명·KT(LTE)·LED·거치형·설치일·제조사), 엑셀 표 복사, 단순 번호 나열 모두 자동 인식합니다.")
+    st.caption(
+        f"세로형 장애 내역, 엑셀 표 복사, 단순 번호 나열 모두 자동 인식합니다. "
+        f"(전체 최대 {MAX_REGISTER_STOPS}개 등록 → 팀 나누기 후 팀별 최대 {MAX_ROUTE_STOPS}개 최적화)"
+    )
     with st.form("bulk_add_form", clear_on_submit=True):
         bulk_text = st.text_area(
             "장애 내역 또는 번호 여러 개 붙여넣기",
@@ -578,9 +668,11 @@ with tab_bulk:
             if replace_mode and (matched or missing):
                 st.session_state["selected_codes"] = []
                 st.session_state["stop_meta"] = {}
-                st.session_state.pop("route_result", None)
+                st.session_state["route_results"] = {}
 
-            added = []
+            added_sw = 0
+            added_bd = 0
+            added_count = 0
             duplicates = []
             overflow = []
             for c in matched:
@@ -588,13 +680,19 @@ with tab_bulk:
                     if c in meta_map:
                         st.session_state["stop_meta"][c] = meta_map[c]
                     duplicates.append(c)
-                elif len(st.session_state["selected_codes"]) >= MAX_STOPS:
+                elif len(st.session_state["selected_codes"]) >= MAX_REGISTER_STOPS:
                     overflow.append(c)
                 else:
                     st.session_state["selected_codes"].append(c)
                     if c in meta_map:
                         st.session_state["stop_meta"][c] = meta_map[c]
-                    added.append(f"{c}({stops_db[c]['name']})")
+                    invalidate_routes_for_code(c)
+                    added_count += 1
+                    tk = get_team_key(c)
+                    if tk == "sw":
+                        added_sw += 1
+                    elif tk == "bd":
+                        added_bd += 1
 
             mode_label = {
                 "vertical": "장애내역(세로형)",
@@ -602,15 +700,15 @@ with tab_bulk:
                 "plain": "번호목록",
             }.get(mode, "")
 
-            if added:
+            if added_count:
                 prefix = f"[{mode_label}] " if mode_label else ""
-                msg = f"{prefix}{len(added)}개 반영되었습니다."
+                msg = f"{prefix}{added_count}개 반영되었습니다 (수정·중원 {added_sw} / 분당 {added_bd})."
                 if duplicates:
                     msg += f" / 중복 제외 {len(duplicates)}건"
                 if missing:
                     msg += f" / 없는 번호: {', '.join(missing)}"
                 if overflow:
-                    msg += f" / 최대 {MAX_STOPS}개 초과 제외: {', '.join(overflow)}"
+                    msg += f" / 최대 {MAX_REGISTER_STOPS}개 초과 제외: {', '.join(overflow)}"
                 st.session_state["feedback"] = ("success", msg)
             elif missing:
                 st.session_state["feedback"] = ("error", f"목록에 없는 번호입니다: {', '.join(missing)}")
@@ -629,74 +727,218 @@ if st.session_state["feedback"]:
     else:
         st.error(f"❌ {msg}")
 
-# --- 4. 등록된 정류장 목록 (개별 제거 / 전체 삭제) ---
+# --- 4. 등록된 정류장 목록 & 권역별 2개 팀 분리 ---
 selected_codes = st.session_state["selected_codes"]
 matched_stops = [stops_db[c] for c in selected_codes if c in stops_db]
+sw_stops, bd_stops, other_stops = split_stops_by_team(matched_stops)
+
+sw_5 = sum(1 for s in sw_stops if get_district(s["mobile"]) == "수정구")
+sw_6 = sum(1 for s in sw_stops if get_district(s["mobile"]) == "중원구")
+
+active_team_key = "all"
+target_stops = matched_stops
 
 if matched_stops:
+    st.divider()
     h_col, clr_col = st.columns([3.5, 1.2])
-    h_col.subheader(f"📝 등록된 정류장 ({len(matched_stops)}개)")
+    if not st.session_state["split_mode"]:
+        h_col.subheader(f"📝 등록된 정류장 ({len(matched_stops)}개)")
+    else:
+        h_col.subheader(f"🔀 팀별 분리 목록 (총 {len(matched_stops)}개)")
+
     if clr_col.button("전체 삭제", use_container_width=True):
         st.session_state["selected_codes"] = []
         st.session_state["stop_meta"] = {}
+        st.session_state["split_mode"] = False
+        st.session_state["selected_team"] = None
+        st.session_state["route_results"] = {}
         st.session_state["feedback"] = ("warning", "등록된 정류장을 모두 삭제했습니다.")
-        st.session_state.pop("route_result", None)
         st.rerun()
 
-    for idx, s in enumerate(matched_stops, start=1):
-        with st.container(border=True):
-            c_info, c_del = st.columns([4.2, 1.0])
-            meta = st.session_state["stop_meta"].get(s["mobile"], {})
-            detail = format_meta_line(s, meta)
-            c_info.markdown(
-                f"**{idx}. [{s['mobile']}] {s['name']}**  \n<small>{detail}</small>",
-                unsafe_allow_html=True,
+    # 팀 분리 / 통합 토글 버튼
+    if not st.session_state["split_mode"]:
+        if st.button(
+            f"🔀 권역별 2개 팀으로 나누기 (수정·중원 {len(sw_stops)}개 / 분당 {len(bd_stops)}개)",
+            type="secondary",
+            use_container_width=True,
+        ):
+            st.session_state["split_mode"] = True
+            # 한 팀에만 정류장이 있으면 자동 선택, 둘 다 있으면 사용자가 직접 고르게 비워둠
+            if sw_stops and not bd_stops:
+                st.session_state["selected_team"] = "sw"
+            elif bd_stops and not sw_stops:
+                st.session_state["selected_team"] = "bd"
+            else:
+                st.session_state["selected_team"] = None
+            st.rerun()
+
+        # 통합 목록 출력
+        st.caption(f"권역 요약: 수정구(5) **{sw_5}개** · 중원구(6) **{sw_6}개** · 분당구(7) **{len(bd_stops)}개**")
+        for idx, s in enumerate(matched_stops, start=1):
+            with st.container(border=True):
+                c_info, c_del = st.columns([4.2, 1.0])
+                meta = st.session_state["stop_meta"].get(s["mobile"], {})
+                detail = format_meta_line(s, meta, include_district=True)
+                c_info.markdown(
+                    f"**{idx}. [{s['mobile']}] {s['name']}**  \n<small>{detail}</small>",
+                    unsafe_allow_html=True,
+                )
+                if c_del.button("제거", key=f"remove_all_{s['mobile']}", use_container_width=True):
+                    remove_stop_action(s["mobile"], s["name"])
+    else:
+        if st.button("📋 전체 통합 목록으로 돌아가기", use_container_width=True):
+            st.session_state["split_mode"] = False
+            st.session_state["selected_team"] = None
+            st.rerun()
+
+        col_sw, col_bd = st.columns(2)
+        cur_sel = st.session_state["selected_team"]
+
+        # 왼쪽: 수정·중원팀 (5, 6)
+        with col_sw:
+            with st.container(border=True):
+                is_sw = cur_sel == "sw"
+                badge = " · ✅ 선택됨" if is_sw else ""
+                st.markdown(f"#### 수정·중원팀 ({len(sw_stops)}개){badge}")
+                st.caption(f"수정구(5): {sw_5}개 · 중원구(6): {sw_6}개")
+                if st.button(
+                    "✔ 수정·중원팀 선택됨" if is_sw else "이 팀으로 경로 짜기",
+                    key="pick_team_sw",
+                    type="primary" if is_sw else "secondary",
+                    use_container_width=True,
+                    disabled=(len(sw_stops) == 0),
+                ):
+                    st.session_state["selected_team"] = "sw"
+                    st.rerun()
+
+                if not sw_stops:
+                    st.caption("배정된 정류장이 없습니다.")
+                else:
+                    for idx, s in enumerate(sw_stops, start=1):
+                        meta = st.session_state["stop_meta"].get(s["mobile"], {})
+                        detail = format_meta_line(s, meta, include_district=True)
+                        ci, cd = st.columns([3.8, 1.2])
+                        ci.markdown(
+                            f"**{idx}. [{s['mobile']}] {s['name']}**  \n<small>{detail}</small>",
+                            unsafe_allow_html=True,
+                        )
+                        if cd.button("제거", key=f"remove_sw_{s['mobile']}", use_container_width=True):
+                            remove_stop_action(s["mobile"], s["name"])
+
+        # 오른쪽: 분당팀 (7)
+        with col_bd:
+            with st.container(border=True):
+                is_bd = cur_sel == "bd"
+                badge = " · ✅ 선택됨" if is_bd else ""
+                st.markdown(f"#### 분당팀 ({len(bd_stops)}개){badge}")
+                st.caption(f"분당구(7): {len(bd_stops)}개")
+                if st.button(
+                    "✔ 분당팀 선택됨" if is_bd else "이 팀으로 경로 짜기",
+                    key="pick_team_bd",
+                    type="primary" if is_bd else "secondary",
+                    use_container_width=True,
+                    disabled=(len(bd_stops) == 0),
+                ):
+                    st.session_state["selected_team"] = "bd"
+                    st.rerun()
+
+                if not bd_stops:
+                    st.caption("배정된 정류장이 없습니다.")
+                else:
+                    for idx, s in enumerate(bd_stops, start=1):
+                        meta = st.session_state["stop_meta"].get(s["mobile"], {})
+                        detail = format_meta_line(s, meta, include_district=True)
+                        ci, cd = st.columns([3.8, 1.2])
+                        ci.markdown(
+                            f"**{idx}. [{s['mobile']}] {s['name']}**  \n<small>{detail}</small>",
+                            unsafe_allow_html=True,
+                        )
+                        if cd.button("제거", key=f"remove_bd_{s['mobile']}", use_container_width=True):
+                            remove_stop_action(s["mobile"], s["name"])
+
+        if other_stops:
+            st.warning(
+                "5·6·7로 시작하지 않는 기타 번호가 있습니다: "
+                + ", ".join([f"{s['mobile']}({s['name']})" for s in other_stops])
             )
-            if c_del.button("제거", key=f"remove_{s['mobile']}", use_container_width=True):
-                st.session_state["selected_codes"].remove(s["mobile"])
-                st.session_state["stop_meta"].pop(s["mobile"], None)
-                st.session_state["feedback"] = ("warning", f"[{s['mobile']}] {s['name']} 제거되었습니다.")
-                st.session_state.pop("route_result", None)
-                st.rerun()
+
+        if cur_sel == "sw":
+            active_team_key = "sw"
+            target_stops = sw_stops
+        elif cur_sel == "bd":
+            active_team_key = "bd"
+            target_stops = bd_stops
+        else:
+            active_team_key = None
+            target_stops = []
 
 # --- 5. 최적화 실행 ---
-if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_container_width=True):
+if st.session_state["split_mode"] and matched_stops:
+    if active_team_key is None:
+        st.info("위에서 **수정·중원팀** 또는 **분당팀** 중 하나를 선택해 주세요.")
+        calc_clicked = False
+    else:
+        t_name = TEAM_INFO[active_team_key]["name"]
+        calc_label = f"🚀 {t_name} 최적 이동 경로 계산하기 ({len(target_stops)}곳)"
+        calc_clicked = st.button(calc_label, type="primary", use_container_width=True)
+else:
+    calc_label = (
+        f"🚀 전체 최적 이동 경로 계산하기 ({len(target_stops)}곳)"
+        if matched_stops
+        else "🚀 최적 이동 경로 계산하기"
+    )
+    calc_clicked = st.button(calc_label, type="primary", use_container_width=True)
+
+if calc_clicked:
     if not app_key:
         st.error("TMAP App Key가 비어 있습니다. 코드 상단 HARDCODED_TMAP_KEY 또는 사이드바 설정을 확인해 주세요.")
-    elif len(matched_stops) < 2:
+    elif len(target_stops) == 1:
+        only = target_stops[0]
+        st.warning(f"정류장이 1곳([{only['mobile']}] {only['name']})뿐이라 순서 최적화 없이 바로 길안내를 열어 주세요.")
+        st.markdown(render_single_stop_links(only), unsafe_allow_html=True)
+    elif len(target_stops) < 2:
         st.error("최소 2개 이상의 정류장을 등록해 주세요.")
-    elif len(matched_stops) > MAX_STOPS:
-        st.error(f"한 번에 최대 {MAX_STOPS}개까지 최적화할 수 있습니다.")
+    elif len(target_stops) > MAX_ROUTE_STOPS:
+        if not st.session_state["split_mode"] and (sw_stops and bd_stops):
+            st.error(
+                f"한 번에 최대 {MAX_ROUTE_STOPS}개까지 최적화할 수 있습니다. "
+                f"위의 **'🔀 권역별 2개 팀으로 나누기'** 버튼을 눌러 팀별로 나눠 계산해 주세요."
+            )
+        else:
+            st.error(f"한 번에 최대 {MAX_ROUTE_STOPS}개까지 최적화할 수 있습니다. (현재 {len(target_stops)}개)")
     else:
         start_pt = {"name": start_name, "lat": start_lat, "lon": start_lon}
 
         if end_mode == "출발지로 복귀":
             end_pt = {"name": f"{start_name}(복귀)", "lat": start_lat, "lon": start_lon}
-            via_list = matched_stops
+            via_list = target_stops
             last_stop = None
             include_end_pt = True
         elif end_mode == "직접 지정":
             end_pt = {"name": "지정 도착지", "lat": custom_end_lat, "lon": custom_end_lon}
-            via_list = matched_stops
+            via_list = target_stops
             last_stop = None
             include_end_pt = True
         else:
             farthest = max(
-                matched_stops,
+                target_stops,
                 key=lambda s: haversine_km(start_lat, start_lon, s["lat"], s["lon"]),
             )
             end_pt = {"name": f"[{farthest['mobile']}] {farthest['name']}", "lat": farthest["lat"], "lon": farthest["lon"]}
-            via_list = [s for s in matched_stops if s["mobile"] != farthest["mobile"]]
+            via_list = [s for s in target_stops if s["mobile"] != farthest["mobile"]]
             last_stop = farthest
             include_end_pt = False
 
-        with st.spinner("실제 도로 기준 최적 순서를 계산하는 중..."):
+        team_label = TEAM_INFO[active_team_key]["name"]
+        with st.spinner(f"{team_label} 실제 도로 기준 최적 순서를 계산하는 중..."):
             try:
                 result = call_tmap_optimization(app_key, start_pt, end_pt, via_list)
                 final_stops = list(result["ordered_stops"])
                 if last_stop is not None:
                     final_stops.append(last_stop)
-                st.session_state["route_result"] = {
+                st.session_state["route_results"][active_team_key] = {
+                    "team_key": active_team_key,
+                    "team_name": team_label,
                     "start_pt": start_pt,
                     "end_pt": end_pt,
                     "include_end_pt": include_end_pt,
@@ -717,13 +959,14 @@ if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_conta
                         "4. 출처가 `Streamlit Secrets`로 뜨면 Secrets에 남은 이전 키를 삭제하세요."
                     )
 
-# --- 6. 결과 표시 (요약 + 카카오맵/네이버지도 경로 열기 + 지도 + 체크리스트) ---
-if "route_result" in st.session_state:
-    res = st.session_state["route_result"]
+# --- 6. 결과 표시 (선택된 팀 또는 전체 결과) ---
+res = st.session_state["route_results"].get(active_team_key) if active_team_key else None
+if res:
     total_km = safe_float(res.get("total_distance"), 0.0) / 1000
     total_min = round(safe_float(res.get("total_time"), 0.0) / 60)
 
     st.divider()
+    st.subheader(f"📍 최적 방문 순서 — {res['team_name']}")
     c1, c2, c3 = st.columns(3)
     c1.metric("방문 지점", f"{len(res['stops'])}곳")
     c2.metric("총 이동거리", f"{total_km:.1f} km")
@@ -829,32 +1072,14 @@ if "route_result" in st.session_state:
 
     st_folium(m, width=None, height=380, returned_objects=[])
 
-    st.subheader("📍 최적 방문 순서")
     for idx, s in enumerate(res["stops"], start=1):
         with st.container(border=True):
             col_chk, col_info, col_btn = st.columns([0.5, 3.0, 2.5])
-            done = col_chk.checkbox("", key=f"done_{idx}_{s['mobile']}")
+            done = col_chk.checkbox("", key=f"done_{res['team_key']}_{idx}_{s['mobile']}")
             title = f"**{idx}. [{s['mobile']}] {s['name']}**"
             if done:
                 title = f"~~{idx}. [{s['mobile']}] {s['name']}~~"
             meta = st.session_state["stop_meta"].get(s["mobile"], {})
-            detail = format_meta_line(s, meta)
+            detail = format_meta_line(s, meta, include_district=True)
             col_info.markdown(f"{title}  \n<small>{detail}</small>", unsafe_allow_html=True)
-
-            tmap_url = make_tmap_deeplink(s["name"], s["lon"], s["lat"])
-            kakao_url = make_kakaomap_link(s["name"], s["lon"], s["lat"])
-            naver_url = make_navermap_link(s["name"], s["lon"], s["lat"])
-            col_btn.markdown(
-                f'<div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">'
-                f'<a href="{tmap_url}" style="display:inline-block;padding:6px 9px;'
-                f'background:#2563EB;color:white;border-radius:6px;text-decoration:none;'
-                f'font-size:12px;font-weight:600;">티맵</a>'
-                f'<a href="{kakao_url}" target="_blank" style="display:inline-block;padding:6px 9px;'
-                f'background:#FEE500;color:#191919;border-radius:6px;text-decoration:none;'
-                f'font-size:12px;font-weight:600;">카카오</a>'
-                f'<a href="{naver_url}" style="display:inline-block;padding:6px 9px;'
-                f'background:#03C75A;color:white;border-radius:6px;text-decoration:none;'
-                f'font-size:12px;font-weight:600;">네이버</a>'
-                f'</div>',
-                unsafe_allow_html=True,
-            )
+            col_btn.markdown(render_single_stop_links(s), unsafe_allow_html=True)
