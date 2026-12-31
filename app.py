@@ -15,9 +15,12 @@ st.set_page_config(
     layout="centered",
 )
 
-# --- TMAP App Key (하드코딩) ---
-# 3번째 글자가 대문자 I인지 소문자 l인지 스크린샷상 구분이 어려우니 인증 오류 시 해당 글자만 확인하세요.
-HARDCODED_TMAP_KEY = "P9IRybujnj2diDDjHtG8e4GY0y3FMsQp2p8QVQrZ"
+# --- 기본 설정 (여기만 수정하면 바로 반영됩니다) ---
+# 3번째 글자를 대문자 I -> 소문자 l로 수정 (인증 오류 시 SK open API 대시보드에서 키를 직접 복사해 붙여넣으세요)
+HARDCODED_TMAP_KEY = "P9lRybujnj2diDDjHtG8e4GY0y3FMsQp2p8QVQrZ"
+DEFAULT_START_NAME = "탄천종합운동장(출발)"
+DEFAULT_START_LAT = 37.410498   # stops.json 7361번(탄천종합운동장, 야탑1동) 기준
+DEFAULT_START_LON = 127.122201  # stops.json 7361번(127.1222005) 반올림
 NAVER_APP_NAME = "bit-route.streamlit.app"
 
 MAX_STOPS = 20
@@ -55,6 +58,21 @@ def safe_float(val, default=0.0):
         return float(val)
     except (ValueError, TypeError):
         return default
+
+
+def sanitize_app_key(raw_key):
+    """앱키 앞뒤 공백이나 복사 시 딸려온 한글('재발급' 등) 자동 제거"""
+    m_key = re.search(r"[A-Za-z0-9_\-]{20,}", str(raw_key or ""))
+    return m_key.group(0) if m_key else str(raw_key or "").strip()
+
+
+def mask_app_key(raw_key):
+    cleaned = sanitize_app_key(raw_key)
+    if not cleaned:
+        return "(비어 있음)"
+    if len(cleaned) <= 10:
+        return f"{cleaned[:2]}*** ({len(cleaned)}자)"
+    return f"{cleaned[:5]}...{cleaned[-4:]} ({len(cleaned)}자)"
 
 
 def haversine_km(lat1, lon1, lat2, lon2):
@@ -406,9 +424,7 @@ def call_tmap_optimization(app_key, start_pt, end_pt, via_stops):
         "viaPoints": via_points,
     }
 
-    # 앱키 앞뒤 공백이나 복사 시 딸려온 한글('재발급' 등) 자동 제거
-    m_key = re.search(r"[A-Za-z0-9_\-]{20,}", str(app_key))
-    clean_key = m_key.group(0) if m_key else str(app_key).strip()
+    clean_key = sanitize_app_key(app_key)
     if not clean_key.isascii():
         raise RuntimeError("TMAP App Key에 영문/숫자 외의 문자(한글 등)가 포함되어 있습니다. 키 값만 정확히 입력해 주세요.")
 
@@ -468,13 +484,18 @@ def call_tmap_optimization(app_key, start_pt, end_pt, via_stops):
 st.title("🚌 정류장 장애처리 최적 경로")
 st.caption(f"등록 가능 정류장: {len(stops_db):,}개 (쉼터·테스트 제외, 05081 / 5081 모두 입력 가능)")
 
-default_key = ""
+secrets_key = ""
 try:
-    default_key = st.secrets.get("TMAP_APP_KEY", "")
+    secrets_key = str(st.secrets.get("TMAP_APP_KEY", "") or "").strip()
 except Exception:
-    default_key = ""
-if not default_key:
+    secrets_key = ""
+
+if secrets_key:
+    default_key = secrets_key
+    default_key_source = "Streamlit Secrets"
+else:
     default_key = HARDCODED_TMAP_KEY
+    default_key_source = "코드 기본값"
 
 with st.sidebar:
     st.header("⚙️ 설정")
@@ -484,11 +505,18 @@ with st.sidebar:
         type="password",
         help="코드에 기본 키가 들어가 있어 별도 입력 없이 바로 사용할 수 있습니다.",
     )
+    if app_key != default_key:
+        active_key_source = "사이드바 직접 입력"
+    else:
+        active_key_source = default_key_source
+    st.caption(f"적용 키: `{mask_app_key(app_key)}` · 출처: **{active_key_source}**")
+    if active_key_source == "Streamlit Secrets":
+        st.warning("Secrets의 TMAP_APP_KEY가 코드 기본값보다 우선 적용 중입니다. 이전/오류 키가 남아 있다면 Secrets에서 삭제하세요.")
     st.divider()
-    st.subheader("출발지 좌표 (기본: 성남시청)")
-    start_name = st.text_input("출발지 이름", value="성남시청(출발)")
-    start_lat = st.number_input("출발 위도", value=37.4200, format="%.6f")
-    start_lon = st.number_input("출발 경도", value=127.1265, format="%.6f")
+    st.subheader("출발지 좌표 (기본: 탄천종합운동장)")
+    start_name = st.text_input("출발지 이름", value=DEFAULT_START_NAME)
+    start_lat = st.number_input("출발 위도", value=DEFAULT_START_LAT, format="%.6f")
+    start_lon = st.number_input("출발 경도", value=DEFAULT_START_LON, format="%.6f")
 
     st.subheader("도착지 설정")
     end_mode = st.radio(
@@ -496,8 +524,8 @@ with st.sidebar:
         ["가장 먼 정류장에서 종료", "출발지로 복귀", "직접 지정"],
         index=0,
     )
-    custom_end_lat = st.number_input("도착 위도", value=37.4200, format="%.6f", disabled=(end_mode != "직접 지정"))
-    custom_end_lon = st.number_input("도착 경도", value=127.1265, format="%.6f", disabled=(end_mode != "직접 지정"))
+    custom_end_lat = st.number_input("도착 위도", value=DEFAULT_START_LAT, format="%.6f", disabled=(end_mode != "직접 지정"))
+    custom_end_lon = st.number_input("도착 경도", value=DEFAULT_START_LON, format="%.6f", disabled=(end_mode != "직접 지정"))
 
 # --- 3. 입력 탭 (기존 1개씩 등록 + 장애내역 붙여넣기) ---
 tab_single, tab_bulk = st.tabs(["🔢 번호 1개씩 등록", "📋 장애내역 · 여러 번호 붙여넣기"])
@@ -678,7 +706,16 @@ if st.button("🚀 최적 이동 경로 계산하기", type="primary", use_conta
                     "route_coords": result["route_coords"],
                 }
             except Exception as e:
-                st.error(f"경로 계산 실패: {e}")
+                err_msg = str(e)
+                st.error(f"경로 계산 실패: {err_msg}")
+                if "INVALID_API_KEY" in err_msg or "(403)" in err_msg:
+                    st.info(
+                        f"**확인 사항** (현재 전송 키: `{mask_app_key(app_key)}` / 출처: **{active_key_source}**)\n"
+                        "1. SK open API `대시보드 → 앱 → BIS 최적동선 → 앱키(appKey)`의 실제 값과 3번째 글자(`I` vs `l`) 등 오타 여부를 확인하세요.\n"
+                        "2. `재발급`을 누른 적이 있다면 새 앱키를 `HARDCODED_TMAP_KEY`에 직접 복사해 붙여넣으세요.\n"
+                        "3. `상품 관리` 탭에서 **TMAP** 상품이 켜져(ON) 있는지 확인하세요.\n"
+                        "4. 출처가 `Streamlit Secrets`로 뜨면 Secrets에 남은 이전 키를 삭제하세요."
+                    )
 
 # --- 6. 결과 표시 (요약 + 카카오맵/네이버지도 경로 열기 + 지도 + 체크리스트) ---
 if "route_result" in st.session_state:
